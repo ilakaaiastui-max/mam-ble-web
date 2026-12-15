@@ -1,7 +1,7 @@
 <!doctype html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cargador MAM BLE</title>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MAM BLE Offline v1.1</title><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#183346">
 <style>body{font:16px system-ui;max-width:580px;margin:auto;padding:16px;color:#183346;background:#f8fafc}button{font:inherit;padding:12px;border:0;border-radius:8px;background:#086b78;color:white;margin:4px}button:disabled{opacity:.5}iframe{width:100%;height:420px;border:1px solid #d5dee4;border-radius:12px;background:white}#status{overflow-wrap:anywhere}small{color:#516779}</style></head>
-<body><h1>Cargador MAM BLE</h1><p>Descarga el HTML del nRF5340 y recibe su contador por BLE.</p><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del kit" sandbox="allow-same-origin" hidden></iframe><p><small>Prototipo de laboratorio. Sin autenticacion BLE. El HTML del kit se muestra sin ejecutar sus scripts.</small></p>
+<body><h1>MAM BLE Offline v1.1</h1><p id="offline" role="status">Preparando almacenamiento offline...</p><button id="persist">Proteger almacenamiento local</button><p><label><input id="reuse" type="checkbox"> Reutilizar HTML guardado (si el firmware no ha cambiado)</label><br><small>Desmarca esta opción tras reprogramar el kit para descargar el HTML actualizado.</small></p><p>Descarga el HTML del nRF5340 y recibe su contador por BLE.</p><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del kit" sandbox="allow-same-origin" hidden></iframe><p><small>Prototipo de laboratorio. Sin autenticacion BLE. El HTML del kit se muestra sin ejecutar sus scripts.</small></p>
 <script>
 'use strict';
 const uuid = n => `94a3f00${n}-7b21-4bc5-a92e-751c038c4130`;
@@ -11,7 +11,12 @@ const $ = id => document.getElementById(id);
 let device = null, tx = null, busy = false, carry = '', display = null;
 function status(s){ $('status').textContent = s; }
 function buttons(){ $('connect').disabled = busy || !!device?.gatt.connected; $('disconnect').disabled = busy || !device?.gatt.connected; }
-async function readPage(service, progress = ()=>{}) {
+function stored(key){try{return localStorage.getItem(key);}catch{return null;}}
+function store(key,value){try{localStorage.setItem(key,value);return true;}catch{return false;}}
+const prefKey='mam-ble-v11-reuse';
+$('reuse').checked=stored(prefKey)==='true';
+$('reuse').addEventListener('change',()=>store(prefKey,String($('reuse').checked)));
+async function readPage(service, progress = ()=>{}, deviceId = null, reuse = false) {
   const info = await service.getCharacteristic(uuid(1));
   const request = await service.getCharacteristic(uuid(2));
   const data = await service.getCharacteristic(uuid(3));
@@ -19,6 +24,16 @@ async function readPage(service, progress = ()=>{}) {
   if(meta.byteLength !== 4 || meta.getUint8(0)!==1 || meta.getUint8(1)!==20) throw Error('Protocolo MAM WEB incompatible');
   const size=meta.getUint16(2,true), step=20;
   if(size===0) throw Error('HTML vacio');
+  const key=deviceId ? 'mam-ble-v11-html:'+deviceId : null;
+  if(key && reuse){
+    try{
+      const saved=JSON.parse(stored(key));
+      if(saved && saved.version===1 && saved.size===size && typeof saved.html==='string' && new TextEncoder().encode(saved.html).length===size){
+        progress(size,size,true);
+        return saved.html;
+      }
+    }catch{ /* Cache invalida: descargar de nuevo. */ }
+  }
   const result=new Uint8Array(size);
   for(let index=0, pos=0; pos<size; index++,pos+=step){
     const req=new Uint8Array(2); new DataView(req.buffer).setUint16(0,index,true);
@@ -29,7 +44,9 @@ async function readPage(service, progress = ()=>{}) {
     result.set(new Uint8Array(v.buffer,v.byteOffset,v.byteLength),pos);
     progress(pos+expected,size);
   }
-  return new TextDecoder('utf-8',{fatal:true}).decode(result);
+  const html=new TextDecoder('utf-8',{fatal:true}).decode(result);
+  if(key) store(key,JSON.stringify({version:1,size,html}));
+  return html;
 }
 function parseCounter(text){
   carry+=text; const lines=carry.split('\n'); carry=lines.pop();
@@ -59,7 +76,11 @@ $('connect').addEventListener('click',async()=>{
     status('Conectando...');
     const gatt=await device.gatt.connect();
     const web=await gatt.getPrimaryService(uuid(0));
-    const html=await readPage(web,(n,total)=>status(`Recibiendo HTML: ${n}/${total} bytes`));
+    let fromCache=false;
+    const html=await readPage(web,(n,total,cached=false)=>{
+      fromCache=cached;
+      status(cached?'HTML recuperado del almacenamiento local':`Recibiendo HTML: ${n}/${total} bytes`);
+    },device.id,$('reuse').checked);
     const frame=$('page');
     await new Promise((resolve,reject)=>{
       const timeout=setTimeout(()=>{frame.onload=null;reject(Error('Tiempo agotado al mostrar HTML'));},10000);
@@ -73,7 +94,7 @@ $('connect').addEventListener('click',async()=>{
     tx=await nus.getCharacteristic(TX); carry='';
     tx.addEventListener('characteristicvaluechanged',notify);
     await tx.startNotifications();
-    status('Conectado: HTML recibido del kit. Esperando contador.');
+    status(fromCache?'Conectado: HTML local. Esperando contador.':'Conectado: HTML recibido del kit. Esperando contador.');
   }catch(err){
     if(device?.gatt.connected) device.gatt.disconnect(); cleanup();
     status('Error: '+err.message);
@@ -81,4 +102,20 @@ $('connect').addEventListener('click',async()=>{
 });
 $('disconnect').addEventListener('click',()=>{if(device?.gatt.connected) device.gatt.disconnect();cleanup();status('Desconectado');});
 buttons();
+async function offlineSetup(){
+  if(!('serviceWorker' in navigator)){ $('offline').textContent='Sin soporte de Service Worker'; return; }
+  try{
+    await navigator.serviceWorker.register('./sw.js');
+    await navigator.serviceWorker.ready;
+    $('offline').textContent='Cargador guardado para uso offline. Comprueba cerrando y reabriendo sin Internet.';
+  }catch(e){$('offline').textContent='No se pudo preparar el modo offline: '+e.message;}
+}
+$('persist').addEventListener('click',async()=>{
+  try{
+    if(!navigator.storage?.persist){$('offline').textContent='El navegador no permite solicitar persistencia';return;}
+    const ok=await navigator.storage.persist();
+    $('offline').textContent=ok?'Almacenamiento persistente concedido. No borrar datos del sitio.':'Persistencia no concedida; la cache sigue siendo utilizable, pero puede eliminarse.';
+  }catch(e){$('offline').textContent='Error de almacenamiento: '+e.message;}
+});
+if(typeof navigator!=='undefined') offlineSetup();
 </script></body></html>
