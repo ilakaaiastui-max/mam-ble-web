@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cargador MAM BLE</title>
+<style>body{font:16px system-ui;max-width:580px;margin:auto;padding:16px;color:#183346;background:#f8fafc}button{font:inherit;padding:12px;border:0;border-radius:8px;background:#086b78;color:white;margin:4px}button:disabled{opacity:.5}iframe{width:100%;height:420px;border:1px solid #d5dee4;border-radius:12px;background:white}#status{overflow-wrap:anywhere}small{color:#516779}</style></head>
+<body><h1>Cargador MAM BLE</h1><p>Descarga el HTML del nRF5340 y recibe su contador por BLE.</p><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del kit" sandbox="allow-same-origin" hidden></iframe><p><small>Prototipo de laboratorio. Sin autenticacion BLE. El HTML del kit se muestra sin ejecutar sus scripts.</small></p>
+<script>
+'use strict';
+const uuid = n => `94a3f00${n}-7b21-4bc5-a92e-751c038c4130`;
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const $ = id => document.getElementById(id);
+let device = null, tx = null, busy = false, carry = '', display = null;
+function status(s){ $('status').textContent = s; }
+function buttons(){ $('connect').disabled = busy || !!device?.gatt.connected; $('disconnect').disabled = busy || !device?.gatt.connected; }
+async function readPage(service, progress = ()=>{}) {
+  const info = await service.getCharacteristic(uuid(1));
+  const request = await service.getCharacteristic(uuid(2));
+  const data = await service.getCharacteristic(uuid(3));
+  const meta = await info.readValue();
+  if(meta.byteLength !== 4 || meta.getUint8(0)!==1 || meta.getUint8(1)!==20) throw Error('Protocolo MAM WEB incompatible');
+  const size=meta.getUint16(2,true), step=20;
+  if(size===0) throw Error('HTML vacio');
+  const result=new Uint8Array(size);
+  for(let index=0, pos=0; pos<size; index++,pos+=step){
+    const req=new Uint8Array(2); new DataView(req.buffer).setUint16(0,index,true);
+    await request.writeValueWithResponse(req);
+    const v=await data.readValue();
+    const expected=Math.min(step,size-pos);
+    if(v.byteLength!==expected) throw Error(`Fragmento ${index}: ${v.byteLength}/${expected} bytes`);
+    result.set(new Uint8Array(v.buffer,v.byteOffset,v.byteLength),pos);
+    progress(pos+expected,size);
+  }
+  return new TextDecoder('utf-8',{fatal:true}).decode(result);
+}
+function parseCounter(text){
+  carry+=text; const lines=carry.split('\n'); carry=lines.pop();
+  if(carry.length>256) carry='';
+  let value=null;
+  for(const line of lines){ const m=/^CNT:\s*(\d{1,10})\s*$/.exec(line); if(m && Number(m[1])<=4294967295) value=Number(m[1]); }
+  return value;
+}
+function notify(e){
+  const v=e.target.value;
+  const n=parseCounter(new TextDecoder().decode(v));
+  if(n!==null && display) display.textContent=String(n);
+}
+function cleanup(){
+  if(tx) tx.removeEventListener('characteristicvaluechanged',notify);
+  tx=null; carry=''; if(display) display.textContent='--'; display=null;
+  $('page').hidden=true; buttons();
+}
+function disconnected(e){ if(e.target!==device) return; cleanup(); status('Desconectado'); }
+$('connect').addEventListener('click',async()=>{
+  if(busy) return; busy=true; buttons();
+  try{
+    if(!isSecureContext || !navigator.bluetooth) throw Error('Abre el cargador en Chrome desde HTTPS o localhost compatible');
+    if(device) device.removeEventListener('gattserverdisconnected',disconnected);
+    device=await navigator.bluetooth.requestDevice({filters:[{name:'MAM_COUNTER'}],optionalServices:[uuid(0),NUS]});
+    device.addEventListener('gattserverdisconnected',disconnected);
+    status('Conectando...');
+    const gatt=await device.gatt.connect();
+    const web=await gatt.getPrimaryService(uuid(0));
+    const html=await readPage(web,(n,total)=>status(`Recibiendo HTML: ${n}/${total} bytes`));
+    const frame=$('page');
+    await new Promise((resolve,reject)=>{
+      const timeout=setTimeout(()=>{frame.onload=null;reject(Error('Tiempo agotado al mostrar HTML'));},10000);
+      frame.onload=()=>{clearTimeout(timeout);frame.onload=null;resolve();};
+      frame.srcdoc=html;
+    });
+    display=frame.contentDocument?.getElementById('counter');
+    if(!display) throw Error('El HTML no contiene id=counter');
+    frame.hidden=false;
+    const nus=await gatt.getPrimaryService(NUS);
+    tx=await nus.getCharacteristic(TX); carry='';
+    tx.addEventListener('characteristicvaluechanged',notify);
+    await tx.startNotifications();
+    status('Conectado: HTML recibido del kit. Esperando contador.');
+  }catch(err){
+    if(device?.gatt.connected) device.gatt.disconnect(); cleanup();
+    status('Error: '+err.message);
+  }finally{busy=false;buttons();}
+});
+$('disconnect').addEventListener('click',()=>{if(device?.gatt.connected) device.gatt.disconnect();cleanup();status('Desconectado');});
+buttons();
+</script></body></html>
