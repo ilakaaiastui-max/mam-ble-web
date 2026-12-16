@@ -1,6 +1,6 @@
-// MAM BLE Offline v2.0. Incrementar CACHE al publicar una nueva version.
+// MAM BLE Offline v2.1. Incrementar CACHE al publicar una nueva version.
 const PREFIX='mam-ble-web-offline-';
-const CACHE=PREFIX+'v2.0';
+const CACHE=PREFIX+'v2.1';
 const BASE=self.registration.scope;
 const ASSETS=['index.html','manifest.webmanifest','icon-192.png','icon-512.png'].map(x=>new URL(x,BASE).href);
 const INDEX=ASSETS[0];
