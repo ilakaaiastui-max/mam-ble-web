@@ -1,121 +1,59 @@
-<!doctype html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MAM BLE Offline v1.1</title><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#183346">
-<style>body{font:16px system-ui;max-width:580px;margin:auto;padding:16px;color:#183346;background:#f8fafc}button{font:inherit;padding:12px;border:0;border-radius:8px;background:#086b78;color:white;margin:4px}button:disabled{opacity:.5}iframe{width:100%;height:420px;border:1px solid #d5dee4;border-radius:12px;background:white}#status{overflow-wrap:anywhere}small{color:#516779}</style></head>
-<body><h1>MAM BLE Offline v1.1</h1><p id="offline" role="status">Preparando almacenamiento offline...</p><button id="persist">Proteger almacenamiento local</button><p><label><input id="reuse" type="checkbox"> Reutilizar HTML guardado (si el firmware no ha cambiado)</label><br><small>Desmarca esta opción tras reprogramar el kit para descargar el HTML actualizado.</small></p><p>Descarga el HTML del nRF5340 y recibe su contador por BLE.</p><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del kit" sandbox="allow-same-origin" hidden></iframe><p><small>Prototipo de laboratorio. Sin autenticacion BLE. El HTML del kit se muestra sin ejecutar sus scripts.</small></p>
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#183346"><title>MAM BLE Scope V2.0</title><style>body{font:15px system-ui;max-width:680px;margin:auto;padding:12px;color:#183346;background:#f8fafc}h1{font-size:21px}button{font:inherit;border:0;border-radius:8px;background:#086b78;color:white;padding:10px;margin:3px}button:disabled{opacity:.5}iframe{width:100%;height:535px;border:0;border-radius:12px}p{overflow-wrap:anywhere}small{color:#516779}</style></head><body>
+<h1>MAM BLE Scope V2.0</h1><p id="offline">Preparando modo offline…</p><button id="persist">Proteger almacenamiento</button><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del nRF5340" sandbox="allow-scripts" hidden></iframe><p><small>Prototipo de laboratorio. Conectar únicamente a tu kit de confianza. Sin autenticación BLE ni firma del HTML.</small></p>
 <script>
 'use strict';
-const uuid = n => `94a3f00${n}-7b21-4bc5-a92e-751c038c4130`;
-const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
-const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
-const $ = id => document.getElementById(id);
-let device = null, tx = null, busy = false, carry = '', display = null;
-function status(s){ $('status').textContent = s; }
-function buttons(){ $('connect').disabled = busy || !!device?.gatt.connected; $('disconnect').disabled = busy || !device?.gatt.connected; }
-function stored(key){try{return localStorage.getItem(key);}catch{return null;}}
-function store(key,value){try{localStorage.setItem(key,value);return true;}catch{return false;}}
-const prefKey='mam-ble-v11-reuse';
-$('reuse').checked=stored(prefKey)==='true';
-$('reuse').addEventListener('change',()=>store(prefKey,String($('reuse').checked)));
-async function readPage(service, progress = ()=>{}, deviceId = null, reuse = false) {
-  const info = await service.getCharacteristic(uuid(1));
-  const request = await service.getCharacteristic(uuid(2));
-  const data = await service.getCharacteristic(uuid(3));
-  const meta = await info.readValue();
-  if(meta.byteLength !== 4 || meta.getUint8(0)!==1 || meta.getUint8(1)!==20) throw Error('Protocolo MAM WEB incompatible');
-  const size=meta.getUint16(2,true), step=20;
-  if(size===0) throw Error('HTML vacio');
-  const key=deviceId ? 'mam-ble-v11-html:'+deviceId : null;
-  if(key && reuse){
-    try{
-      const saved=JSON.parse(stored(key));
-      if(saved && saved.version===1 && saved.size===size && typeof saved.html==='string' && new TextEncoder().encode(saved.html).length===size){
-        progress(size,size,true);
-        return saved.html;
-      }
-    }catch{ /* Cache invalida: descargar de nuevo. */ }
-  }
-  const result=new Uint8Array(size);
-  for(let index=0, pos=0; pos<size; index++,pos+=step){
-    const req=new Uint8Array(2); new DataView(req.buffer).setUint16(0,index,true);
-    await request.writeValueWithResponse(req);
-    const v=await data.readValue();
-    const expected=Math.min(step,size-pos);
-    if(v.byteLength!==expected) throw Error(`Fragmento ${index}: ${v.byteLength}/${expected} bytes`);
-    result.set(new Uint8Array(v.buffer,v.byteOffset,v.byteLength),pos);
-    progress(pos+expected,size);
-  }
-  const html=new TextDecoder('utf-8',{fatal:true}).decode(result);
-  if(key) store(key,JSON.stringify({version:1,size,html}));
-  return html;
+const uuid=n=>`94a3f0${n}-7b21-4bc5-a92e-751c038c4130`;
+const $=id=>document.getElementById(id),frame=$('page');
+let device=null,frequency=null,stream=null,busy=false,writing=false,active=false,epoch=0;
+function status(s){$('status').textContent=s;}
+function buttons(){$('connect').disabled=busy||!!device?.gatt.connected;$('disconnect').disabled=busy||!device?.gatt.connected;}
+function crc32(bytes){let c=0xffffffff;for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (c^0xffffffff)>>>0;}
+async function readPage(web,id,progress){
+ const info=await web.getCharacteristic(uuid('01')),req=await web.getCharacteristic(uuid('02')),data=await web.getCharacteristic(uuid('03'));
+ const meta=await info.readValue();if(meta.byteLength!==8||meta.getUint8(0)!==2||meta.getUint8(1)!==20)throw Error('Firmware V2.0 necesario');
+ const size=meta.getUint16(2,true),hash=meta.getUint32(4,true),key='mam-scope-v2:'+id;
+ if(!size)throw Error('HTML vacío');
+ const valid=html=>{const bytes=new TextEncoder().encode(html);return bytes.length===size&&crc32(bytes)===hash;};
+ try{const saved=localStorage.getItem(key);if(saved!==null&&valid(saved)){progress(size,size,true);return saved;}}catch{}
+ const result=new Uint8Array(size);for(let pos=0,index=0;pos<size;pos+=20,index++){
+  const request=new Uint8Array(2);new DataView(request.buffer).setUint16(0,index,true);await req.writeValueWithResponse(request);const v=await data.readValue();
+  const count=Math.min(20,size-pos);if(v.byteLength!==count)throw Error('Longitud de fragmento incorrecta');result.set(new Uint8Array(v.buffer,v.byteOffset,v.byteLength),pos);progress(pos+count,size,false);
+ }
+ if(crc32(result)!==hash)throw Error('CRC32 de HTML incorrecto');const html=new TextDecoder('utf-8',{fatal:true}).decode(result);
+ try{localStorage.setItem(key,html);}catch{}return html;
 }
-function parseCounter(text){
-  carry+=text; const lines=carry.split('\n'); carry=lines.pop();
-  if(carry.length>256) carry='';
-  let value=null;
-  for(const line of lines){ const m=/^CNT:\s*(\d{1,10})\s*$/.exec(line); if(m && Number(m[1])<=4294967295) value=Number(m[1]); }
-  return value;
-}
-function notify(e){
-  const v=e.target.value;
-  const n=parseCounter(new TextDecoder().decode(v));
-  if(n!==null && display) display.textContent=String(n);
-}
-function cleanup(){
-  if(tx) tx.removeEventListener('characteristicvaluechanged',notify);
-  tx=null; carry=''; if(display) display.textContent='--'; display=null;
-  $('page').hidden=true; buttons();
-}
-function disconnected(e){ if(e.target!==device) return; cleanup(); status('Desconectado'); }
-$('connect').addEventListener('click',async()=>{
-  if(busy) return; busy=true; buttons();
-  try{
-    if(!isSecureContext || !navigator.bluetooth) throw Error('Abre el cargador en Chrome desde HTTPS o localhost compatible');
-    if(device) device.removeEventListener('gattserverdisconnected',disconnected);
-    device=await navigator.bluetooth.requestDevice({filters:[{name:'MAM_COUNTER'}],optionalServices:[uuid(0),NUS]});
-    device.addEventListener('gattserverdisconnected',disconnected);
-    status('Conectando...');
-    const gatt=await device.gatt.connect();
-    const web=await gatt.getPrimaryService(uuid(0));
-    let fromCache=false;
-    const html=await readPage(web,(n,total,cached=false)=>{
-      fromCache=cached;
-      status(cached?'HTML recuperado del almacenamiento local':`Recibiendo HTML: ${n}/${total} bytes`);
-    },device.id,$('reuse').checked);
-    const frame=$('page');
-    await new Promise((resolve,reject)=>{
-      const timeout=setTimeout(()=>{frame.onload=null;reject(Error('Tiempo agotado al mostrar HTML'));},10000);
-      frame.onload=()=>{clearTimeout(timeout);frame.onload=null;resolve();};
-      frame.srcdoc=html;
-    });
-    display=frame.contentDocument?.getElementById('counter');
-    if(!display) throw Error('El HTML no contiene id=counter');
-    frame.hidden=false;
-    const nus=await gatt.getPrimaryService(NUS);
-    tx=await nus.getCharacteristic(TX); carry='';
-    tx.addEventListener('characteristicvaluechanged',notify);
-    await tx.startNotifications();
-    status(fromCache?'Conectado: HTML local. Esperando contador.':'Conectado: HTML recibido del kit. Esperando contador.');
-  }catch(err){
-    if(device?.gatt.connected) device.gatt.disconnect(); cleanup();
-    status('Error: '+err.message);
-  }finally{busy=false;buttons();}
+function post(m,transfer=[]){frame.contentWindow?.postMessage(m,'*',transfer);}
+function mount(html){return new Promise((resolve,reject)=>{
+ const timer=setTimeout(()=>{window.removeEventListener('message',ready);reject(Error('La interfaz no responde'));},10000);
+ function ready(e){if(e.source===frame.contentWindow&&e.origin==='null'&&e.data?.type==='ready'){clearTimeout(timer);window.removeEventListener('message',ready);resolve();}}
+ window.addEventListener('message',ready);frame.hidden=false;frame.srcdoc=html;
+});}
+function onSamples(e){if(!active||e.target!==stream)return;const v=e.target.value;if(v.byteLength!==20)return;const b=v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength);post({type:'samples',bytes:b},[b]);}
+function cleanup(){epoch++;active=false;writing=false;if(stream)stream.removeEventListener('characteristicvaluechanged',onSamples);stream=null;frequency=null;post({type:'disconnected'});buttons();}
+function onDisconnect(e){if(e.target===device){cleanup();status('Desconectado');}}
+window.addEventListener('message',async e=>{
+ if(e.source!==frame.contentWindow||e.origin!=='null'||e.data?.type!=='frequency'||!active)return;
+ const mhz=e.data.mhz;if(!Number.isInteger(mhz)||mhz<100||mhz>10000||writing){post({type:'frequencyResult',ok:false,error:'Valor no válido u operación en curso'});return;}
+ writing=true;const generation=epoch,characteristic=frequency;
+ try{const b=new ArrayBuffer(4);new DataView(b).setUint32(0,mhz,true);await characteristic.writeValueWithResponse(b);const v=await characteristic.readValue();if(v.byteLength!==4||v.getUint32(0,true)!==mhz)throw Error('Lectura de confirmación no coincide');if(generation===epoch)post({type:'frequencyResult',ok:true,mhz});}
+ catch(err){if(generation===epoch)post({type:'frequencyResult',ok:false,error:String(err.message||err)});}finally{if(generation===epoch)writing=false;}
 });
-$('disconnect').addEventListener('click',()=>{if(device?.gatt.connected) device.gatt.disconnect();cleanup();status('Desconectado');});
-buttons();
-async function offlineSetup(){
-  if(!('serviceWorker' in navigator)){ $('offline').textContent='Sin soporte de Service Worker'; return; }
-  try{
-    await navigator.serviceWorker.register('./sw.js');
-    await navigator.serviceWorker.ready;
-    $('offline').textContent='Cargador guardado para uso offline. Comprueba cerrando y reabriendo sin Internet.';
-  }catch(e){$('offline').textContent='No se pudo preparar el modo offline: '+e.message;}
-}
-$('persist').addEventListener('click',async()=>{
-  try{
-    if(!navigator.storage?.persist){$('offline').textContent='El navegador no permite solicitar persistencia';return;}
-    const ok=await navigator.storage.persist();
-    $('offline').textContent=ok?'Almacenamiento persistente concedido. No borrar datos del sitio.':'Persistencia no concedida; la cache sigue siendo utilizable, pero puede eliminarse.';
-  }catch(e){$('offline').textContent='Error de almacenamiento: '+e.message;}
-});
-if(typeof navigator!=='undefined') offlineSetup();
+$('connect').onclick=async()=>{
+ if(busy)return;busy=true;buttons();let cached=false;
+ try{if(!isSecureContext||!navigator.bluetooth)throw Error('Abre Chrome Android desde HTTPS');
+ if(device)device.removeEventListener('gattserverdisconnected',onDisconnect);
+ device=await navigator.bluetooth.requestDevice({filters:[{name:'MAM_COUNTER'}],optionalServices:[uuid('00'),uuid('10')]});device.addEventListener('gattserverdisconnected',onDisconnect);
+ status('Conectando…');const gatt=await device.gatt.connect();const generation=epoch;
+ const web=await gatt.getPrimaryService(uuid('00')),sig=await gatt.getPrimaryService(uuid('10'));
+ frequency=await sig.getCharacteristic(uuid('11'));stream=await sig.getCharacteristic(uuid('12'));
+ const html=await readPage(web,device.id,(n,total,cache)=>{cached=cache;status(cache?'HTML recuperado de memoria local':`Descargando interfaz: ${n}/${total} bytes`);});
+ await mount(html);const value=await frequency.readValue();if(value.byteLength!==4)throw Error('Frecuencia inválida');const mhz=value.getUint32(0,true);if(mhz<100||mhz>10000)throw Error('Frecuencia fuera de rango');
+ if(generation!==epoch)throw Error('Conexión interrumpida');
+ stream.addEventListener('characteristicvaluechanged',onSamples);await stream.startNotifications();if(generation!==epoch)throw Error('Conexión interrumpida');active=true;post({type:'connected',mhz});status(cached?'Conectado · HTML local · streaming BLE':'Conectado · HTML recibido del kit · streaming BLE');
+ }catch(err){if(device?.gatt.connected)device.gatt.disconnect();cleanup();status('Error: '+(err.message||err));}finally{busy=false;buttons();}
+};
+$('disconnect').onclick=()=>{if(device?.gatt.connected)device.gatt.disconnect();cleanup();status('Desconectado');};
+async function offlineSetup(){try{if(!('serviceWorker' in navigator))throw Error('Service Worker no disponible');await navigator.serviceWorker.register('./sw.js');await navigator.serviceWorker.ready;$('offline').textContent='Modo offline preparado; comprueba cerrando y reabriendo sin Internet.';}catch(e){$('offline').textContent='Modo offline: '+e.message;}}
+$('persist').onclick=async()=>{try{const ok=await navigator.storage.persist();$('offline').textContent=ok?'Persistencia concedida':'Persistencia no concedida; caché sujeta a eliminación';}catch(e){$('offline').textContent=e.message;}};
+buttons();offlineSetup();
 </script></body></html>
