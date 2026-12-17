@@ -1,16 +1,16 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#183346"><title>MAM BLE Scope V2.2</title><style>body{font:15px system-ui;max-width:680px;margin:auto;padding:12px;color:#183346;background:#f8fafc}h1{font-size:21px}button{font:inherit;border:0;border-radius:8px;background:#086b78;color:white;padding:10px;margin:3px}button:disabled{opacity:.5}iframe{width:100%;height:620px;border:0;border-radius:12px}p{overflow-wrap:anywhere}small{color:#516779}</style></head><body>
-<h1>MAM BLE Scope V2.2</h1><p id="offline">Preparando modo offline…</p><button id="persist">Proteger almacenamiento</button><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del nRF5340" sandbox="allow-scripts" hidden></iframe><p><small>Prototipo de laboratorio. Conectar únicamente a tu kit de confianza. Sin autenticación BLE ni firma del HTML.</small></p>
+<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#183346"><title>MAM BLE Temperatura V2.4</title><style>body{font:15px system-ui;max-width:680px;margin:auto;padding:12px;color:#183346;background:#f8fafc}h1{font-size:21px}button{font:inherit;border:0;border-radius:8px;background:#086b78;color:white;padding:10px;margin:3px}button:disabled{opacity:.5}iframe{width:100%;height:620px;border:0;border-radius:12px}p{overflow-wrap:anywhere}small{color:#516779}</style></head><body>
+<h1>MAM BLE Temperatura V2.4</h1><p id="offline">Preparando modo offline…</p><button id="persist">Proteger almacenamiento</button><button id="connect">Conectar</button><button id="disconnect" disabled>Desconectar</button><p id="status" role="status">Desconectado</p><iframe id="page" title="Interfaz del nRF5340" sandbox="allow-scripts" hidden></iframe><p><small>Prototipo de laboratorio. Conectar únicamente a tu kit de confianza. Sin autenticación BLE ni firma del HTML.</small></p>
 <script>
 'use strict';
 const uuid=n=>`94a3f0${n}-7b21-4bc5-a92e-751c038c4130`;
 const $=id=>document.getElementById(id),frame=$('page');
-let device=null,frequency=null,stream=null,streamInfo=null,pollCount=0,busy=false,writing=false,active=false,epoch=0,pollTimer=null,pollTask=null;
+let device=null,stream=null,streamInfo=null,busy=false,active=false,epoch=0,pollTimer=null,pollTask=null;
 function status(s){$('status').textContent=s;}
 function buttons(){$('connect').disabled=busy||!!device?.gatt.connected;$('disconnect').disabled=busy||!device?.gatt.connected;}
 function crc32(bytes){let c=0xffffffff;for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}return (c^0xffffffff)>>>0;}
 async function readPage(web,id,progress){
  const info=await web.getCharacteristic(uuid('01')),req=await web.getCharacteristic(uuid('02')),data=await web.getCharacteristic(uuid('03'));
- const meta=await info.readValue();if(meta.byteLength!==8||meta.getUint8(0)!==3||meta.getUint8(1)!==20)throw Error('Firmware con protocolo MAM WEB 3 necesario (firmware V2.2). Actualiza ambos.');
+ const meta=await info.readValue();if(meta.byteLength!==8||meta.getUint8(0)!==5||meta.getUint8(1)!==20)throw Error('Se necesita firmware V2.4 de temperatura (MAM WEB 5). Actualiza firmware y cargador.');
  const size=meta.getUint16(2,true),hash=meta.getUint32(4,true),key='mam-scope-v2:'+id;
  if(!size)throw Error('HTML vacío');
  const valid=html=>{const bytes=new TextEncoder().encode(html);return bytes.length===size&&crc32(bytes)===hash;};
@@ -28,41 +28,31 @@ function mount(html){return new Promise((resolve,reject)=>{
  function ready(e){if(e.source===frame.contentWindow&&e.origin==='null'&&e.data?.type==='ready'){clearTimeout(timer);window.removeEventListener('message',ready);resolve();}}
  window.addEventListener('message',ready);frame.hidden=false;frame.srcdoc=html;
 });}
-function onSamples(e){if(!active||e.target!==stream)return;const v=e.target.value;if(v.byteLength!==80){post({type:"badBlock"});return;}const b=v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength);post({type:'samples',bytes:b},[b]);}
-function cleanup(){epoch++;active=false;writing=false;clearInterval(pollTimer);pollTimer=null;pollTask=null;if(stream)stream.removeEventListener('characteristicvaluechanged',onSamples);stream=null;frequency=null;streamInfo=null;pollCount=0;post({type:'disconnected'});buttons();}
+function onSamples(e){
+ if(!active||e.target!==stream)return;
+ const v=e.target.value;if(!v||v.byteLength!==16){post({type:'badBlock'});return;}
+ const b=v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength);
+ post({type:'samples',bytes:b},[b]);
+}
+function cleanup(){
+ epoch++;active=false;clearInterval(pollTimer);pollTimer=null;pollTask=null;
+ if(stream)stream.removeEventListener('characteristicvaluechanged',onSamples);
+ stream=null;streamInfo=null;post({type:'disconnected'});buttons();
+}
 function onDisconnect(e){if(e.target===device){cleanup();status('Desconectado');}}
-function frequencyValue(v){if(v.byteLength!==4)throw Error('Frecuencia inválida');const mhz=v.getUint32(0,true);if(mhz<100||mhz>10000)throw Error('Frecuencia fuera de rango');return mhz;}
 function streamInfoValue(v){
- if(v.byteLength!==20||v.getUint8(0)!==1||v.getUint8(1)!==80||v.getUint8(2)!==38||v.getUint16(4,true)!==1000)
-  throw Error('Formato de streaming incompatible: se requiere V2.2 (1000 Hz / 80 B)');
- return {mtu:v.getUint16(6,true),queueDrops:v.getUint32(8,true),notifyErrors:v.getUint32(12,true),missed:v.getUint32(16,true)};
+ if(v.byteLength!==20||v.getUint8(0)!==2||v.getUint8(1)!==16||v.getUint8(2)!==1||v.getUint16(4,true)!==100)
+  throw Error('Formato de temperatura incompatible; se requiere V2.4.');
+ const mtu=v.getUint16(6,true);
+ if(mtu<19)throw Error('ATT MTU insuficiente: '+mtu);
+ return {period:v.getUint16(4,true),mtu,hciErrors:v.getUint32(8,true),notifyErrors:v.getUint32(12,true),missed:v.getUint32(16,true)};
 }
-async function waitStreamMtu(characteristic,generation){
- // The native Android BLE stack and the kit negotiate ATT MTU. Web Bluetooth exposes no MTU request API.
- const deadline=performance.now()+8000;
- while(generation===epoch){
-  const info=streamInfoValue(await characteristic.readValue());
-  if(info.mtu>=83)return info;
-  status('Negociando ATT MTU: '+info.mtu+' (mínimo 83)…');
-  if(performance.now()>=deadline)throw Error('ATT MTU '+info.mtu+' insuficiente: hacen falta 83 o más. Reconecta el kit.');
-  await new Promise(resolve=>setTimeout(resolve,250));
- }
- throw Error('Conexión interrumpida');
-}
-// Keep GATT reads/writes serialized; polling uses the existing characteristic.
-function pollFrequency(){
- if(!active||writing||pollTask||!frequency)return;
- const generation=epoch,characteristic=frequency,diagnostic=streamInfo;
- const task=(async()=>{try{const mhz=frequencyValue(await characteristic.readValue());if(generation===epoch&&active)post({type:'frequencyState',mhz});}catch(err){if(generation===epoch&&active)post({type:'frequencyStale'});}if(generation===epoch&&active&&diagnostic&&++pollCount%4===0){try{const info=streamInfoValue(await diagnostic.readValue());if(generation===epoch&&active)post({type:'streamInfo',...info});}catch{if(generation===epoch&&active)post({type:'streamInfoStale'});}}})();
+function pollInfo(){
+ if(!active||pollTask||!streamInfo)return;
+ const generation=epoch,characteristic=streamInfo;
+ const task=(async()=>{try{const info=streamInfoValue(await characteristic.readValue());if(generation===epoch&&active)post({type:'streamInfo',...info});}catch{if(generation===epoch&&active)post({type:'streamInfoStale'});}})();
  pollTask=task;task.finally(()=>{if(pollTask===task)pollTask=null;});
 }
-window.addEventListener('message',async e=>{
- if(e.source!==frame.contentWindow||e.origin!=='null'||e.data?.type!=='frequency'||!active)return;
- const mhz=e.data.mhz;if(!Number.isInteger(mhz)||mhz<100||mhz>10000||writing){post({type:'frequencyResult',ok:false,error:'Valor no válido u operación en curso'});return;}
- writing=true;const generation=epoch,characteristic=frequency;
- try{if(pollTask)await pollTask;if(generation!==epoch||!active)return;const b=new ArrayBuffer(4);new DataView(b).setUint32(0,mhz,true);await characteristic.writeValueWithResponse(b);if(generation!==epoch)return;const actual=frequencyValue(await characteristic.readValue());if(generation===epoch)post({type:'frequencyResult',ok:true,mhz:actual,requested:mhz});}
- catch(err){if(generation===epoch)post({type:'frequencyResult',ok:false,error:String(err.message||err)});}finally{if(generation===epoch)writing=false;}
-});
 $('connect').onclick=async()=>{
  if(busy)return;busy=true;buttons();let cached=false;
  try{if(!isSecureContext||!navigator.bluetooth)throw Error('Abre Chrome Android desde HTTPS');
@@ -70,12 +60,16 @@ $('connect').onclick=async()=>{
  device=await navigator.bluetooth.requestDevice({filters:[{name:'MAM_COUNTER'}],optionalServices:[uuid('00'),uuid('10')]});device.addEventListener('gattserverdisconnected',onDisconnect);
  status('Conectando…');const gatt=await device.gatt.connect();const generation=epoch;
  const web=await gatt.getPrimaryService(uuid('00')),sig=await gatt.getPrimaryService(uuid('10'));
- frequency=await sig.getCharacteristic(uuid('11'));stream=await sig.getCharacteristic(uuid('12'));
  const html=await readPage(web,device.id,(n,total,cache)=>{cached=cache;status(cache?'HTML recuperado de memoria local':`Descargando interfaz: ${n}/${total} bytes`);});
- streamInfo=await sig.getCharacteristic(uuid('13'));const info=await waitStreamMtu(streamInfo,generation);
- await mount(html);const mhz=frequencyValue(await frequency.readValue());
+ stream=await sig.getCharacteristic(uuid('12'));streamInfo=await sig.getCharacteristic(uuid('13'));
+ const info=streamInfoValue(await streamInfo.readValue());
+ await mount(html);
  if(generation!==epoch)throw Error('Conexión interrumpida');
- stream.addEventListener('characteristicvaluechanged',onSamples);await stream.startNotifications();if(generation!==epoch)throw Error('Conexión interrumpida');active=true;post({type:'connected',mhz});post({type:'streamInfo',...info});pollTimer=setInterval(pollFrequency,250);status(cached?'Conectado · HTML local · streaming BLE':'Conectado · HTML recibido del kit · streaming BLE');
+ stream.addEventListener('characteristicvaluechanged',onSamples);await stream.startNotifications();
+ if(generation!==epoch)throw Error('Conexión interrumpida');
+ active=true;post({type:'connected'});post({type:'streamInfo',...info});
+ pollTimer=setInterval(pollInfo,5000);
+ status(cached?'Conectado · HTML local · temperatura BLE':'Conectado · HTML del kit · temperatura BLE');
  }catch(err){if(device?.gatt.connected)device.gatt.disconnect();cleanup();status('Error: '+(err.message||err));}finally{busy=false;buttons();}
 };
 $('disconnect').onclick=()=>{if(device?.gatt.connected)device.gatt.disconnect();cleanup();status('Desconectado');};
